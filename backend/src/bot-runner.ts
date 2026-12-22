@@ -2,8 +2,8 @@
  * BotRunner — seats and plays the NPCs of all matches (pattern from Portale
  * von Molthar).
  *
- * 1. On start and every few seconds the lobby is scanned for matches with
- *    `setupData.npcSlots`.
+ * 1. On start, whenever a match is created (requestScan) and as a fallback
+ *    once a minute the lobby is scanned for matches with `setupData.npcSlots`.
  * 2. For each NPC seat the runner joins the match (credentials are persisted
  *    so a restarted server can take its seats again) and starts a
  *    boardgame.io client — the bot sees exactly the filtered state a human
@@ -41,7 +41,10 @@ interface BotClient {
 
 /** A bot "thinking" longer than this is wedged; the watchdog resets it. */
 const MAX_THINKING_MS = 15000;
-const SCAN_INTERVAL_MS = 3000;
+/** Fallback only: new matches trigger a scan through requestScan(). */
+const SCAN_INTERVAL_MS = 60_000;
+/** A seat whose join failed is tried again this soon, not with the fallback. */
+const JOIN_RETRY_MS = 3000;
 const WATCHDOG_INTERVAL_MS = 3000;
 
 /**
@@ -65,10 +68,16 @@ export class BotRunner {
   private lobby: LobbyClient;
   private credentials: Record<string, string>;
   private finished = new Set<string>();
-  private timers: ReturnType<typeof setInterval>[] = [];
+  private scanTimer: ReturnType<typeof setInterval> | null = null;
+  /** Runs only while there are bots — an idle server has nothing to watch. */
+  private watchdogTimer: ReturnType<typeof setInterval> | null = null;
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private scanFailing = false;
   /** A scan awaits joins; the next interval must not start a second one meanwhile. */
   private scanning = false;
+  /** A scan was requested while one was running: run another one after it. */
+  private rescan = false;
+  private joinFailed = false;
 
   constructor(
     private readonly serverUrl: string,
@@ -80,24 +89,55 @@ export class BotRunner {
 
   async start(): Promise<void> {
     await this.scan();
-    this.timers.push(setInterval(() => this.scan(), SCAN_INTERVAL_MS));
-    this.timers.push(setInterval(() => this.watchdog(), WATCHDOG_INTERVAL_MS));
+    this.scanTimer = setInterval(() => this.scan(), SCAN_INTERVAL_MS);
   }
 
   stop(): void {
-    for (const t of this.timers) clearInterval(t);
+    if (this.scanTimer) clearInterval(this.scanTimer);
+    if (this.retryTimer) clearTimeout(this.retryTimer);
+    this.scanTimer = this.retryTimer = null;
     for (const bot of this.bots.values()) this.stopBot(bot);
     this.bots.clear();
+    this.updateWatchdog();
+  }
+
+  /** A match was created: seat its NPCs now instead of with the next fallback scan. */
+  requestScan(): void {
+    if (this.scanning) {
+      this.rescan = true;
+      return;
+    }
+    this.scan().catch((err) => console.error("[BotRunner] Scan failed:", err));
   }
 
   /** Finds matches with NPC seats that have no running bot yet. */
   async scan(): Promise<void> {
     if (this.scanning) return;
     this.scanning = true;
+    this.joinFailed = false;
     try {
       await this.scanOnce();
     } finally {
       this.scanning = false;
+      this.updateWatchdog();
+    }
+    if (this.rescan) {
+      this.rescan = false;
+      await this.scan();
+    } else if (this.joinFailed && !this.retryTimer && this.scanTimer) {
+      this.retryTimer = setTimeout(() => {
+        this.retryTimer = null;
+        this.requestScan();
+      }, JOIN_RETRY_MS);
+    }
+  }
+
+  private updateWatchdog(): void {
+    if (this.bots.size > 0 && !this.watchdogTimer) {
+      this.watchdogTimer = setInterval(() => this.watchdog(), WATCHDOG_INTERVAL_MS);
+    } else if (this.bots.size === 0 && this.watchdogTimer) {
+      clearInterval(this.watchdogTimer);
+      this.watchdogTimer = null;
     }
   }
 
@@ -142,6 +182,7 @@ export class BotRunner {
         this.saveCredentials();
       } catch (err) {
         console.warn(`[BotRunner] Could not join seat ${slot.seat} of ${matchID}, retrying:`, err);
+        this.joinFailed = true;
         return;
       }
     }
@@ -272,6 +313,7 @@ export class BotRunner {
     }
     this.finished.add(matchID);
     this.saveCredentials();
+    this.updateWatchdog();
   }
 
   private stopBot(bot: BotClient): void {

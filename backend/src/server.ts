@@ -64,6 +64,13 @@ server.app.use(async (ctx: any, next: () => Promise<unknown>) => {
   await next();
 });
 const bots = new BotRunner(SELF_URL, join(NPC_DATA_DIR, "npc-credentials.json"));
+storage.onCreate = () => bots.requestScan();
+// Finished and abandoned matches leave memory and file while the server runs
+setInterval(() => {
+  const dropped = storage.sweep();
+  for (const matchID of dropped) bots.finishMatch(matchID);
+  if (dropped.length > 0) console.log(`${dropped.length} alte Partie(n) aufgeräumt`);
+}, 60 * 60 * 1000).unref();
 
 // Spielothek admins end abandoned matches. Traefik sets X-Spielothek-Rolle via
 // forwardAuth (a client-sent one is dropped); the Spielothek calls 127.0.0.1 directly.

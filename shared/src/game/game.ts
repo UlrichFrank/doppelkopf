@@ -47,6 +47,9 @@ export const Doppelkopf: Game<DoppelkopfState, Record<string, unknown>, SetupDat
   playerView: ({ G, playerID }) => viewFor(G, playerID === null || playerID === undefined ? null : Number(playerID)),
 
   turn: { activePlayers: ActivePlayers.ALL },
+  // The whole match is one turn, so boardgame.io would never clear its undo
+  // stack: every move kept a full copy of the state (1 MB per match). Nobody undoes.
+  disableUndo: true,
 
   moves: {
     declareReservation: serverMove(({ G, playerID, random }, reservation: Reservation) =>
